@@ -47,7 +47,6 @@
 #include <mrpt/system/os.h>
 #include <mrpt/system/progress.h>
 #include <mrpt/system/string_utils.h>
-#include <mrpt/version.h>
 
 #include <CLI/CLI.hpp>
 #include <kiss_icp/pipeline/KissICP.hpp>
@@ -524,12 +523,8 @@ int main_odometry()
             const auto& ys = pc.getPointsBufferRef_y();
             const auto& zs = pc.getPointsBufferRef_z();
 
-#if MRPT_VERSION >= 0x020f00  // 2.15.0
             auto* Ts = pc.getPointsBufferRef_float_field(
                 mrpt::maps::CPointsMap::POINT_FIELD_TIMESTAMP);
-#else
-            const auto* Ts = pc.getPointsBufferRef_timestamp();  // optional
-#endif
             const size_t N = xs.size();
 
             for (size_t j = 0; j < N; j++)

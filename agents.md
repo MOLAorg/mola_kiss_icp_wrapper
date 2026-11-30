@@ -73,8 +73,4 @@ Last checked 2026-11-30, against the binary sync of humble, jazzy, kilted (activ
 announced) and lyrical, and rosdistro for rolling (no synced binaries for its platform yet).
 MRPT is the `mrpt3` release: MRPT 3 is required, so tests against MRPT 2.x versions are dead code.
 
-| Gate | Used in | Provided by | First version | Added | In all active distros |
-|---|---|---|---|---|---|
-| `MRPT_VERSION >= 0x020f00` | `apps/mola-lidar-odometry-cli-kiss.cpp` | MRPT | 2.15.0 | 2025-10-25 | yes: ready to remove (MRPT 3 is required) |
-
-Not listed, as optional dependencies: `HAVE_MOLA_INPUT_*`.
+None. (`HAVE_MOLA_INPUT_*` marks optional inputs.)
