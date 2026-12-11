@@ -27,6 +27,7 @@
 
 #include <mola_kernel/interfaces/OfflineDatasetSource.h>
 #include <mola_kernel/pretty_print_exception.h>
+#include <mola_kernel/utils/OfflineReplay.h>
 #include <mola_yaml/yaml_helpers.h>
 #include <mp2p_icp_filters/Generator.h>
 #include <mrpt/core/Clock.h>
@@ -404,6 +405,107 @@ std::shared_ptr<mola::OfflineDatasetSource> dataset_from_paris_luco()
 }
 #endif
 
+/** Feeds each LiDAR observation to KISS-ICP, synchronously, and records the
+ *  estimated pose. */
+class KissIcpConsumer : public mola::RawDataConsumer
+{
+   public:
+    KissIcpConsumer(
+        kiss_icp::pipeline::KissICP&          kissIcp,
+        const kiss_icp::pipeline::KISSConfig& kissCfg,
+        mrpt::poses::CPose3DInterpolator&     trajectory)
+        : kissIcp_(kissIcp), kissCfg_(kissCfg), trajectory_(trajectory)
+    {
+        g_.initialize({});
+    }
+
+    void onNewObservation(const mrpt::obs::CObservation::ConstPtr& obs) override
+    {
+        // mrpt -> Eigen pointcloud
+        std::vector<Eigen::Vector3d> inputPts;
+        std::vector<double>          inputPtTimestamps;
+        // Latest point time [s], relative to the observation timestamp:
+        double lastPointTime = 0;
+
+        auto lmbPcToPoints = [&](const mrpt::maps::CPointsMap& pc)
+        {
+            const auto& xs = pc.getPointsBufferRef_x();
+            const auto& ys = pc.getPointsBufferRef_y();
+            const auto& zs = pc.getPointsBufferRef_z();
+
+            auto* Ts = pc.getPointsBufferRef_float_field(
+                mrpt::maps::CPointsMap::POINT_FIELD_TIMESTAMP);
+            const size_t N = xs.size();
+
+            for (size_t j = 0; j < N; j++)
+            {
+                inputPts.emplace_back(xs[j], ys[j], zs[j]);
+            }
+
+            if (Ts && !Ts->empty())
+            {
+                ASSERT_(Ts->size() == N);
+
+                // KISS ICP assumes times in the range [0,1]:
+
+                const float t0 = *std::min_element(Ts->cbegin(), Ts->cend());
+                const float t1 = *std::max_element(Ts->cbegin(), Ts->cend());
+
+                // A constant time field (e.g. instantaneous, simulated
+                // scans) carries no timing: handle it as a missing one.
+                if (t1 > t0)
+                {
+                    const float k = 1.0f / (t1 - t0);
+
+                    for (size_t j = 0; j < N; j++)
+                    {
+                        inputPtTimestamps.emplace_back(((*Ts)[j] - t0) * k);
+                    }
+
+                    lastPointTime = t1;
+                }
+            }
+        };
+
+        // Load lazy-load obs:
+        obs->load();
+
+        // generic conversion to point cloud:
+        {
+            mp2p_icp::metric_map_t mm;
+            g_.process(*obs, mm);
+            const auto rawLayer = mm.point_layer("raw");
+            ASSERT_(rawLayer);
+            lmbPcToPoints(*rawLayer);
+        }
+
+        if (inputPts.empty()) { return; }
+
+        // Empty timestamps: no de-skew for this scan.
+        kissIcp_.RegisterFrame(inputPts, inputPtTimestamps);
+        registrations_++;
+
+        // A de-skewed scan is expressed at the time of its latest point, so
+        // that is the time the estimated pose refers to.
+        const bool deskewed = kissCfg_.deskew && !inputPtTimestamps.empty();
+        const auto poseTime =
+            deskewed ? mrpt::system::timestampAdd(obs->timestamp, lastPointTime)
+                     : obs->timestamp;
+        trajectory_.insert(
+            poseTime, mrpt::poses::CPose3D::FromHomogeneousMatrix(
+                          kissIcp_.pose().matrix()));
+    }
+
+    size_t registrations() const { return registrations_; }
+
+   private:
+    kiss_icp::pipeline::KissICP&          kissIcp_;
+    const kiss_icp::pipeline::KISSConfig& kissCfg_;
+    mrpt::poses::CPose3DInterpolator&     trajectory_;
+    mp2p_icp_filters::Generator           g_;
+    size_t                                registrations_ = 0;
+};
+
 int main_odometry()
 {
     kiss_icp::pipeline::KISSConfig kissCfg;
@@ -481,111 +583,44 @@ int main_odometry()
     const double tStart = mrpt::Clock::nowDouble();
 
     size_t nDatasetEntriesToRun = dataset->datasetSize();
-    if (arg_firstN_set) nDatasetEntriesToRun = arg_firstN;
-
-    mp2p_icp_filters::Generator g;
-    g.initialize({});
+    if (arg_firstN_set) { nDatasetEntriesToRun = arg_firstN; }
 
     mrpt::poses::CPose3DInterpolator estimatedTrajectory;
+    KissIcpConsumer kissConsumer(kissIcp, kissCfg, estimatedTrajectory);
+
+    // ONE LiDAR observation per entry, optionally only from one sensor:
+    using namespace mrpt::obs;
+    const auto pickLidar = mola::select_first_of_classes(
+        {CLASS_ID(CObservationRotatingScan), CLASS_ID(CObservationPointCloud),
+         CLASS_ID(CObservation3DRangeScan), CLASS_ID(CObservation2DRangeScan),
+         CLASS_ID(CObservationVelodyneScan)});
+    const auto pick = [&](const CSensoryFrame& sf)
+    {
+        auto obs = pickLidar(sf);
+        if (!obs.empty() && !arg_lidarLabel.empty() &&
+            obs.front()->sensorLabel != arg_lidarLabel)
+        {
+            obs.clear();
+        }
+        return obs;
+    };
+
+    mola::OfflineReplay replay;
+    replay.add_source(dataset, 0, nDatasetEntriesToRun);
+    replay.add_consumer(&kissConsumer, pick);
 
     std::cout << "\n";  // Needed for the VT100 codes below.
 
-    // Run:
-    for (size_t i = 0; i < nDatasetEntriesToRun; i++)
+    size_t lastRegistrations = 0;
+    replay.after_step        = [&](const mola::ReplayStep& step)
     {
-        // Get observations from the dataset:
-        using namespace mrpt::obs;
+        const size_t nReg = kissConsumer.registrations();
+        if (nReg == lastRegistrations) { return true; }
+        lastRegistrations = nReg;
 
-        const auto sf = dataset->datasetGetObservations(i);
-        ASSERT_(sf);
-
-        CObservation::Ptr obs;
-        obs = sf->getObservationByClass<CObservationRotatingScan>();
-        if (!obs) obs = sf->getObservationByClass<CObservationPointCloud>();
-        if (!obs) obs = sf->getObservationByClass<CObservation3DRangeScan>();
-        if (!obs) obs = sf->getObservationByClass<CObservation2DRangeScan>();
-        if (!obs) obs = sf->getObservationByClass<CObservationVelodyneScan>();
-
-        if (!obs) continue;
-
-        if (!arg_lidarLabel.empty() && obs->sensorLabel != arg_lidarLabel)
-            continue;
-
-        // mrpt -> Eigen pointcloud
-        std::vector<Eigen::Vector3d> inputPts;
-        std::vector<double>          inputPtTimestamps;
-        // Latest point time [s], relative to the observation timestamp:
-        double lastPointTime = 0;
-
-        auto lmbPcToPoints = [&](const mrpt::maps::CPointsMap& pc)
+        if ((nReg - 1) % 20 == 0)
         {
-            const auto& xs = pc.getPointsBufferRef_x();
-            const auto& ys = pc.getPointsBufferRef_y();
-            const auto& zs = pc.getPointsBufferRef_z();
-
-            auto* Ts = pc.getPointsBufferRef_float_field(
-                mrpt::maps::CPointsMap::POINT_FIELD_TIMESTAMP);
-            const size_t N = xs.size();
-
-            for (size_t j = 0; j < N; j++)
-            {
-                inputPts.emplace_back(xs[j], ys[j], zs[j]);
-            }
-
-            if (Ts && !Ts->empty())
-            {
-                ASSERT_(Ts->size() == N);
-
-                // KISS ICP assumes times in the range [0,1]:
-
-                const float t0 = *std::min_element(Ts->cbegin(), Ts->cend());
-                const float t1 = *std::max_element(Ts->cbegin(), Ts->cend());
-
-                // A constant time field (e.g. instantaneous, simulated
-                // scans) carries no timing: handle it as a missing one.
-                if (t1 > t0)
-                {
-                    const float k = 1.0f / (t1 - t0);
-
-                    for (size_t j = 0; j < N; j++)
-                        inputPtTimestamps.emplace_back(((*Ts)[j] - t0) * k);
-
-                    lastPointTime = t1;
-                }
-            }
-        };
-
-        // Load lazy-load obs:
-        obs->load();
-
-        // generic conversion to point cloud:
-        {
-            mp2p_icp::metric_map_t mm;
-            g.process(*obs, mm);
-            const auto rawLayer = mm.point_layer("raw");
-            ASSERT_(rawLayer);
-            lmbPcToPoints(*rawLayer);
-        }
-
-        if (inputPts.empty()) continue;
-
-        // Empty timestamps: no de-skew for this scan.
-        kissIcp.RegisterFrame(inputPts, inputPtTimestamps);
-
-        // A de-skewed scan is expressed at the time of its latest point, so
-        // that is the time the estimated pose refers to.
-        const bool deskewed = kissCfg.deskew && !inputPtTimestamps.empty();
-        const auto poseTime =
-            deskewed ? mrpt::system::timestampAdd(obs->timestamp, lastPointTime)
-                     : obs->timestamp;
-        estimatedTrajectory.insert(
-            poseTime, mrpt::poses::CPose3D::FromHomogeneousMatrix(
-                          kissIcp.pose().matrix()));
-
-        static int cnt = 0;
-        if (cnt++ % 20 == 0)
-        {
-            cnt             = 0;
+            const size_t i  = step.entry_index;
             const size_t N  = (dataset->datasetSize() - 1);
             const double pc = (1.0 * i) / N;
 
@@ -603,7 +638,11 @@ int main_odometry()
 
             std::cout.flush();
         }
-    }
+        return true;
+    };
+
+    // Run:
+    replay.run();
 
     if (arg_outPath_set)
     {

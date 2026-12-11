@@ -12,7 +12,7 @@ they map to the KISS-ICP parameters.
 
 | path | what |
 |---|---|
-| `apps/mola-lidar-odometry-cli-kiss.cpp` | the whole wrapper |
+| `apps/mola-lidar-odometry-cli-kiss.cpp` | the whole wrapper; the dataset is replayed with `mola::OfflineReplay` (mola_kernel) into a small `RawDataConsumer` adapter that calls `RegisterFrame()` |
 | `submodules/kiss-icp` | git submodule: KISS-ICP's C++ core, branch `v1.3.0-mola` of `MOLAorg/kiss-icp-optional-tbb`. Upstream code, do not reformat |
 
 Each input flag exists only if its MOLA input package was found at build time
@@ -38,8 +38,10 @@ colcon build --packages-up-to mola_kiss_icp_wrapper
 colcon test --packages-select mola_kiss_icp_wrapper
 ```
 
-The only test is a smoke test (`cli_help`: the CLI links, loads and parses
-its arguments). CI: `.github/workflows/build-ros.yml` (colcon build and tests)
+Tests: a smoke test (`cli_help`: the CLI links, loads and parses its
+arguments), and `regression_kitti_00_extract` (`test/*.sh`, needs
+`mola_test_datasets`): one pose per scan of the 3-scan KITTI fragment, the last
+one within 10 cm of the ground truth. CI: `.github/workflows/build-ros.yml` (colcon build and tests)
 and `check-clang-format.yml` (only `apps/`).
 
 ## Code style
