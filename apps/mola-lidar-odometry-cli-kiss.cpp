@@ -26,8 +26,8 @@
  */
 
 #include <mola_kernel/interfaces/OfflineDatasetSource.h>
+#include <mola_kernel/interfaces/RawDataConsumer.h>
 #include <mola_kernel/pretty_print_exception.h>
-#include <mola_kernel/utils/OfflineReplay.h>
 #include <mola_yaml/yaml_helpers.h>
 #include <mp2p_icp_filters/Generator.h>
 #include <mrpt/core/Clock.h>
@@ -78,6 +78,11 @@
 
 #if defined(HAVE_MOLA_INPUT_PARIS_LUCO)
 #include <mola_input_paris_luco_dataset/ParisLucoDataset.h>
+#endif
+
+#if __has_include(<mola_kernel/utils/OfflineReplay.h>)
+#include <mola_kernel/utils/OfflineReplay.h>
+#define MOLA_KISS_CLI_HAS_OFFLINE_REPLAY 1
 #endif
 
 #include <cstdlib>
@@ -588,8 +593,41 @@ int main_odometry()
     mrpt::poses::CPose3DInterpolator estimatedTrajectory;
     KissIcpConsumer kissConsumer(kissIcp, kissCfg, estimatedTrajectory);
 
-    // ONE LiDAR observation per entry, optionally only from one sensor:
+    std::cout << "\n";  // Needed for the VT100 codes below.
+
+    // After each dataset entry `i`:
+    size_t     lastRegistrations = 0;
+    const auto afterEntry        = [&](size_t i)
+    {
+        const size_t nReg = kissConsumer.registrations();
+        if (nReg == lastRegistrations) { return; }
+        lastRegistrations = nReg;
+
+        if ((nReg - 1) % 20 == 0)
+        {
+            const size_t N  = (dataset->datasetSize() - 1);
+            const double pc = (1.0 * i) / N;
+
+            const double tNow = mrpt::Clock::nowDouble();
+            const double ETA  = pc > 0 ? (tNow - tStart) * (1.0 / pc - 1) : .0;
+            const double totalTime = ETA + (tNow - tStart);
+
+            std::cout
+                << "\033[A\33[2KT\r"  // VT100 codes: up and clear line
+                << mrpt::system::progress(pc, 30)
+                << mrpt::format(
+                       " %6zu/%6zu (%.02f%%) ETA=%s / T=%s\n", i, N, 100 * pc,
+                       mrpt::system::formatTimeInterval(ETA).c_str(),
+                       mrpt::system::formatTimeInterval(totalTime).c_str());
+
+            std::cout.flush();
+        }
+    };
+
+    // Run, with ONE LiDAR observation per entry, optionally only from one
+    // sensor:
     using namespace mrpt::obs;
+#if defined(MOLA_KISS_CLI_HAS_OFFLINE_REPLAY)
     const auto pickLidar = mola::select_first_of_classes(
         {CLASS_ID(CObservationRotatingScan), CLASS_ID(CObservationPointCloud),
          CLASS_ID(CObservation3DRangeScan), CLASS_ID(CObservation2DRangeScan),
@@ -608,41 +646,43 @@ int main_odometry()
     mola::OfflineReplay replay;
     replay.add_source(dataset, 0, nDatasetEntriesToRun);
     replay.add_consumer(&kissConsumer, pick);
-
-    std::cout << "\n";  // Needed for the VT100 codes below.
-
-    size_t lastRegistrations = 0;
-    replay.after_step        = [&](const mola::ReplayStep& step)
+    replay.after_step = [&](const mola::ReplayStep& step)
     {
-        const size_t nReg = kissConsumer.registrations();
-        if (nReg == lastRegistrations) { return true; }
-        lastRegistrations = nReg;
-
-        if ((nReg - 1) % 20 == 0)
-        {
-            const size_t i  = step.entry_index;
-            const size_t N  = (dataset->datasetSize() - 1);
-            const double pc = (1.0 * i) / N;
-
-            const double tNow = mrpt::Clock::nowDouble();
-            const double ETA  = pc > 0 ? (tNow - tStart) * (1.0 / pc - 1) : .0;
-            const double totalTime = ETA + (tNow - tStart);
-
-            std::cout
-                << "\033[A\33[2KT\r"  // VT100 codes: up and clear line
-                << mrpt::system::progress(pc, 30)
-                << mrpt::format(
-                       " %6zu/%6zu (%.02f%%) ETA=%s / T=%s\n", i, N, 100 * pc,
-                       mrpt::system::formatTimeInterval(ETA).c_str(),
-                       mrpt::system::formatTimeInterval(totalTime).c_str());
-
-            std::cout.flush();
-        }
+        afterEntry(step.entry_index);
         return true;
     };
-
-    // Run:
     replay.run();
+#else
+    for (size_t i = 0; i < nDatasetEntriesToRun; i++)
+    {
+        const auto sf = dataset->datasetGetObservations(i);
+        ASSERT_(sf);
+
+        CObservation::Ptr obs;
+        obs = sf->getObservationByClass<CObservationRotatingScan>();
+        if (!obs) { obs = sf->getObservationByClass<CObservationPointCloud>(); }
+        if (!obs)
+        {
+            obs = sf->getObservationByClass<CObservation3DRangeScan>();
+        }
+        if (!obs)
+        {
+            obs = sf->getObservationByClass<CObservation2DRangeScan>();
+        }
+        if (!obs)
+        {
+            obs = sf->getObservationByClass<CObservationVelodyneScan>();
+        }
+        if (!obs) { continue; }
+        if (!arg_lidarLabel.empty() && obs->sensorLabel != arg_lidarLabel)
+        {
+            continue;
+        }
+
+        kissConsumer.onNewObservation(obs);
+        afterEntry(i);
+    }
+#endif
 
     if (arg_outPath_set)
     {

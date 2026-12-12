@@ -12,7 +12,7 @@ they map to the KISS-ICP parameters.
 
 | path | what |
 |---|---|
-| `apps/mola-lidar-odometry-cli-kiss.cpp` | the whole wrapper; the dataset is replayed with `mola::OfflineReplay` (mola_kernel) into a small `RawDataConsumer` adapter that calls `RegisterFrame()` |
+| `apps/mola-lidar-odometry-cli-kiss.cpp` | the whole wrapper; the dataset is replayed with `mola::OfflineReplay` (mola_kernel; a plain loop with older versions) into a small `RawDataConsumer` adapter that calls `RegisterFrame()` |
 | `submodules/kiss-icp` | git submodule: KISS-ICP's C++ core, branch `v1.3.0-mola` of `MOLAorg/kiss-icp-optional-tbb`. Upstream code, do not reformat |
 
 Each input flag exists only if its MOLA input package was found at build time
@@ -40,7 +40,7 @@ colcon test --packages-select mola_kiss_icp_wrapper
 
 Tests: a smoke test (`cli_help`: the CLI links, loads and parses its
 arguments), and `regression_kitti_00_extract` (`test/*.sh`, needs
-`mola_test_datasets`): one pose per scan of the 3-scan KITTI fragment, the last
+`mola_test_datasets` and `mola_input_rawlog`): one pose per scan of the 3-scan KITTI fragment, the last
 one within 10 cm of the ground truth. CI: `.github/workflows/build-ros.yml` (colcon build and tests)
 and `check-clang-format.yml` (only `apps/`).
 
@@ -75,4 +75,8 @@ Last checked 2026-11-30, against the binary sync of humble, jazzy, kilted (activ
 announced) and lyrical, and rosdistro for rolling (no synced binaries for its platform yet).
 MRPT is the `mrpt3` release: MRPT 3 is required, so tests against MRPT 2.x versions are dead code.
 
-None. (`HAVE_MOLA_INPUT_*` marks optional inputs.)
+(`HAVE_MOLA_INPUT_*` marks optional inputs: not a gate.)
+
+| Gate | Used in | Provided by | First version | Added | In all active distros |
+|---|---|---|---|---|---|
+| `__has_include(<mola_kernel/utils/OfflineReplay.h>)` (`MOLA_KISS_CLI_HAS_OFFLINE_REPLAY`) | `mola-lidar-odometry-cli-kiss.cpp` | mola_kernel | 3.9.0 | 2026-12-12 | no: jazzy (3.4.0) |

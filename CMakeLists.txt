@@ -91,9 +91,9 @@ if (DETECTED_ROS2)
 		# Smoke test: the CLI links, loads and parses its arguments.
 		add_test(NAME cli_help COMMAND mola-lidar-odometry-cli-kiss --help)
 
-		# Regression test on a small KITTI fragment:
+		# Regression test on a small KITTI fragment (a rawlog):
 		find_package(mola_test_datasets QUIET)
-		if (mola_test_datasets_FOUND)
+		if (mola_test_datasets_FOUND AND mola_input_rawlog_FOUND)
 			add_test(NAME regression_kitti_00_extract
 				COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/test/regression_kitti_00_extract.sh
 					$<TARGET_FILE:mola-lidar-odometry-cli-kiss>

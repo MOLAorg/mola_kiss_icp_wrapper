@@ -16,7 +16,7 @@
   <license>MIT</license>
 
   <depend>mola_common</depend>
-  <depend version_gte="3.9.0">mola_kernel</depend> <!-- utils/OfflineReplay.h -->
+  <depend>mola_kernel</depend>
   <depend>mp2p_icp</depend>
 
   <depend>mrpt_maps</depend>
